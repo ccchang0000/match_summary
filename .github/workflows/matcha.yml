@@ -90,12 +90,14 @@ jobs:
           HEALTH_GAP_SECONDS: "1800"
           # Optional external watchdog URL, kept secret and never logged.
           HEALTHCHECK_URL: ${{ secrets.HEALTHCHECK_URL }}
-          # Try normal login once; manual verification/failure falls back to public stock.
-          KOYAMAEN_PUBLIC_ONLY: "false"
-          KOYAMAEN_ENABLE_LOGIN: "true"
+          # Public stock monitoring only; never submit shop account credentials.
+          PUBLIC_ONLY: "true"
+          ENABLE_LOGIN: "false"
+          HORII_ENABLE_LOGIN: "false"
+          IPPODO_ENABLE_LOGIN: "false"
+          KOYAMAEN_PUBLIC_ONLY: "true"
+          KOYAMAEN_ENABLE_LOGIN: "false"
           KOYAMAEN_PUBLIC_CHANGE_ALERTS: "true"
-          KOYAMAEN_LOGIN_EMAIL: ${{ secrets.KOYAMAEN_LOGIN_EMAIL }}
-          KOYAMAEN_LOGIN_PASSWORD: ${{ secrets.KOYAMAEN_LOGIN_PASSWORD }}
           # Secrets — set these under repo Settings > Secrets and variables > Actions.
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
