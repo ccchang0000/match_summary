@@ -1,3 +1,5 @@
+import base64
+import binascii
 import json
 import logging
 import os
@@ -124,7 +126,7 @@ SITE_DEFAULTS = {
         "target_product_urls": (
             "https://global.ippodo-tea.co.jp/collections/matcha/products/matcha5010331,"
             "https://global.ippodo-tea.co.jp/collections/matcha/products/matcha5010431,"
-            "https://global.ippodo-tea.co.jp/collections/matcha/products/matcha6105023,"
+            "https://global.ippodo-tea.co.jp/collections/matcha/products/matcha5010531,"
             "https://global.ippodo-tea.co.jp/collections/matcha/products/matcha5010931,"
             "https://global.ippodo-tea.co.jp/collections/matcha/products/matcha5010831,"
             "https://global.ippodo-tea.co.jp/collections/matcha/products/matcha5018231"
@@ -1267,6 +1269,8 @@ def shopify_cart_add_url(product_url: str) -> str:
 
 
 def fetch_shopify_product_data(session: requests.Session, cfg: SiteConfig, product_url: str):
+    if is_koyamaen_url(product_url):
+        return None  # WooCommerce site; no Shopify JSON endpoint.
     json_url = shopify_product_json_url(product_url)
     if not json_url:
         return None
@@ -1396,6 +1400,155 @@ def looks_like_blocked_or_challenge_page(
     )
 
 
+def join_display_values(values: list[object]) -> str:
+    return " / ".join(dict.fromkeys(str(value).strip() for value in values if str(value).strip()))
+
+def variation_row_label(row) -> str:
+    size_text = ""
+    for attr in row.select(".product-attributes dl"):
+        key = attr.select_one("dt")
+        value = attr.select_one("dd")
+        key_text = key.get_text(" ", strip=True).casefold() if key else ""
+        if value and any(marker in key_text for marker in ["size", "容量", "内容量"]):
+            size_text = value.get_text(" ", strip=True)
+            break
+
+    label = size_text or product_size_hint(row.get_text(" ", strip=True))
+    sku = ""
+    for attr in row.select(".product-attributes dl"):
+        key = attr.select_one("dt")
+        value = attr.select_one("dd")
+        key_text = key.get_text(" ", strip=True).casefold() if key else ""
+        if value and "sku" in key_text:
+            sku = value.get_text(" ", strip=True)
+            break
+
+    parts = [label] if label else []
+    if sku:
+        parts.append(f"SKU {sku}")
+    return ", ".join(parts)
+
+def koyamaen_stripe_product(soup: BeautifulSoup) -> dict:
+    """Read public JSON without executing JS or returning payment configuration.
+
+    Payment Plugins Stripe 4.0.20 DataTransformer::transform_product maps
+    isInStock directly to WC_Product::is_in_stock(). Bind it to this page's
+    product ID; a parent flag does not identify an available variation.
+    """
+    root = soup.select_one('[id^="product-"][class~="product"]')
+    if root is None or not re.fullmatch(r"product-\d+", root.get("id", "")):
+        return {}
+    product_id = root["id"].split("-", 1)[1]
+    observations = []
+    for script in soup.select("script"):
+        raw = script.string or script.get_text()
+        src = script.get("src", "")
+        if src.startswith("data:text/javascript;base64,"):
+            try:
+                raw = base64.b64decode(src.split(",", 1)[1], validate=True).decode("utf-8")
+            except (ValueError, binascii.Error, UnicodeError):
+                continue
+        elif src:
+            continue  # Never fetch or execute scripts.
+        match = re.search(r"window\s*(?:\[\s*['\"]wcStripeSettings['\"]\s*\]|\.wcStripeSettings)\s*=\s*", raw)
+        if not match:
+            continue
+        try:
+            data, _ = json.JSONDecoder().raw_decode(raw[match.end():])
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(data, dict) or data.get("page") != "product":
+            continue
+        product = data.get("product")
+        if (isinstance(product, dict) and str(product.get("id")) == product_id
+                and type(product.get("isInStock")) is bool):
+            observations.append({key: product.get(key) for key in ("id", "isInStock", "variation_id")})
+    if observations and all(item == observations[0] for item in observations):
+        return observations[0]
+    return {}
+
+def parse_koyamaen_public_stock(soup: BeautifulSoup, product_url: str, text: str) -> dict:
+    """Use explicit WooCommerce stock evidence, scoped away from recommendations."""
+    name = parse_product_name(soup)
+    result = {"status": "UNKNOWN", "url": product_url, "product_name": name,
+              "page_text_sample": text[:800]}
+    title = soup.select_one("title")
+    if ((title and title.get_text(strip=True).casefold() in {"just a moment...", "attention required! | cloudflare"})
+            or looks_like_blocked_or_challenge_page(str(soup), soup, text, False)):
+        return {**result, "message": "Challenge page; stock could not be confirmed."}
+    root = soup.select_one('[id^="product-"][class~="product"]')
+    region = BeautifulSoup(str(root or soup), "html.parser")
+    for related in region.select("#product-related, .related, .up-sells, aside"):
+        related.decompose()
+
+    def evidence_status(node):
+        sold = bool(node.select_one(".stock.out-of-stock"))
+        available = bool(node.select_one(".stock.in-stock")) or has_enabled_add_to_cart_control(node, product_url)
+        return "UNKNOWN" if sold and available else "IN_STOCK" if available else "SOLD_OUT" if sold else "UNKNOWN"
+
+    rows = region.select(".product-form-row") or region.select("[data-variation_id]")
+    variants = [{"id": row.get("data-variation_id", ""), "label": variation_row_label(row),
+                 "status": evidence_status(row)} for row in rows]
+    # Standard WooCommerce variation payload, when explicitly exposed publicly.
+    for form in region.select("form[data-product_variations]"):
+        try:
+            payload = json.loads(form["data-product_variations"])
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(payload, list):
+            continue
+        for item in payload:
+            if not isinstance(item, dict) or not item.get("variation_id"):
+                continue
+            vid = str(item["variation_id"])
+            existing = next((v for v in variants if str(v["id"]) == vid), None)
+            attributes = item.get("attributes", {})
+            label = join_display_values(str(v) for v in attributes.values()) if isinstance(attributes, dict) else ""
+            variant = existing or {"id": vid, "label": label, "status": "UNKNOWN"}
+            if not existing:
+                variants.append(variant)
+            if type(item.get("is_in_stock")) is bool:
+                variant["status"] = "IN_STOCK" if item["is_in_stock"] else "SOLD_OUT"
+
+    stripe = koyamaen_stripe_product(soup)
+    parent_status = "UNKNOWN"
+    if stripe:
+        status = "IN_STOCK" if stripe["isInStock"] else "SOLD_OUT"
+        vid = stripe.get("variation_id")
+        if vid in (None, 0):
+            parent_status = status
+        else:
+            variant = next((v for v in variants if str(v["id"]) == str(vid)), None)
+            if variant:
+                variant["status"] = status
+
+    available = [v for v in variants if v["status"] == "IN_STOCK"]
+    variant_status = ("IN_STOCK" if available else "SOLD_OUT" if variants and all(
+        v["status"] == "SOLD_OUT" for v in variants) else "UNKNOWN")
+    # A sold-out marker for one size says nothing about unconfirmed sizes.
+    product_region = BeautifulSoup(str(region), "html.parser")
+    for row in product_region.select(".product-form-row, [data-variation_id], .woocommerce-variation"):
+        row.decompose()
+    explicit_status = variant_status if variant_status != "UNKNOWN" else evidence_status(product_region)
+    conflict = parent_status != "UNKNOWN" and explicit_status != "UNKNOWN" and parent_status != explicit_status
+    status = "UNKNOWN" if conflict else explicit_status if explicit_status != "UNKNOWN" else parent_status
+    result.update(status=status, variant_results=variants,
+                  stock_evidence="CONFLICT" if conflict else "WC_STRIPE_IS_IN_STOCK" if stripe else "WOOCOMMERCE_PURCHASE_REGION")
+    if status == "IN_STOCK" and available:
+        labels = [v["label"] for v in available if v["label"]]
+        result.update(variant_labels=labels, variant_label=join_display_values(labels),
+                      variant_ids=[v["id"] for v in available if v["id"]])
+    if status == "UNKNOWN" and "you must register and login to shop" in text.casefold():
+        result.update(unknown_reason="LOGIN_REQUIRED", product_page_identified=bool(
+            name and soup.select_one("h1") and any(v["label"] for v in variants)))
+    result["message"] = f"{name or 'Product'}: {status}; evidence={result['stock_evidence']}."
+    if status == "IN_STOCK" and variants and not available:
+        result["message"] += " Parent product stock confirmed; available sizes remain UNKNOWN."
+    write_global_log(f"[koyamaen] Public stock: {status}; evidence={result['stock_evidence']}; "
+                     f"variants_confirmed={sum(v['status'] != 'UNKNOWN' for v in variants)}/{len(variants)}")
+    return result
+
+
 def parse_single_product_stock(html: str, product_url: str) -> dict:
     soup = BeautifulSoup(html, "html.parser")
     text = page_text(html)
@@ -1403,6 +1556,9 @@ def parse_single_product_stock(html: str, product_url: str) -> dict:
     text_lower = stock_text.casefold()
     product_name = parse_product_name(soup)
     save_koyamaen_debug_detail_html(product_url, product_name, html)
+
+    if is_koyamaen_url(product_url):
+        return parse_koyamaen_public_stock(soup, product_url, text)
 
     shopify_result = parse_embedded_shopify_stock(soup, product_url, text[:800])
     if shopify_result:
@@ -2058,6 +2214,10 @@ def format_in_stock_result_for_alert(site_result: dict, is_new: bool = True) -> 
         f"商品: {product_display_name}",
         f"連結: {product_url}",
     ]
+    if stock.get("variant_labels"):
+        lines.append("Available sizes: " + join_display_values(stock["variant_labels"]))
+    elif stock.get("variant_results") and stock.get("status") == "IN_STOCK":
+        lines.append("Available sizes: UNKNOWN (product-level stock only)")
     if "added_to_cart" in stock:
         if not APP.auto_add_to_cart:
             add_text = "未啟用"
